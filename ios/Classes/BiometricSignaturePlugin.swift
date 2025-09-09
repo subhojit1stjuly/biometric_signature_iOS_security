@@ -123,11 +123,11 @@ public class BiometricSignaturePlugin: NSObject, FlutterPlugin {
 
         // Generate EC key pair in Secure Enclave
         // NOTE: If you want passcode fallback, consider using .userPresence
-        // instead of .biometryAny.
+        // instead of .biometryCurrentSet.
         let ecAccessControl = SecAccessControlCreateWithFlags(
             kCFAllocatorDefault,
             kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly,
-            [.privateKeyUsage, useDeviceCredentials ? .userPresence: .biometryAny],
+            [.privateKeyUsage, useDeviceCredentials ? .userPresence: .biometryCurrentSet],
             nil
         )
 
@@ -484,7 +484,7 @@ private func migrateToSecureEnclave(options: [String: String]?, result: @escapin
     let ecAccessControl = SecAccessControlCreateWithFlags(
         kCFAllocatorDefault,
         kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly,
-        [.privateKeyUsage, .biometryAny],
+        [.privateKeyUsage, .biometryCurrentSet],
         nil
     )
 
@@ -614,6 +614,11 @@ private func migrateToSecureEnclave(options: [String: String]?, result: @escapin
         let ecStatus = SecItemCopyMatching(ecKeyQuery as CFDictionary, &ecItem)
         let ecKeyExists = (ecStatus == errSecSuccess)
 
+        // If checking validity and EC key was not found, it might have been invalidated
+        if checkValidity && ecStatus == errSecItemNotFound {
+            return false // Key was invalidated due to biometric changes
+        }
+
         // Check if encrypted RSA key exists
         let encryptedKeyTag = getBiometricKeyTag()
         let encryptedKeyQuery: [String: Any] = [
@@ -631,12 +636,19 @@ private func migrateToSecureEnclave(options: [String: String]?, result: @escapin
             if !checkValidity {
                 return true
             }
-            // Validate EC key by checking if it supports signing
+            // Validate EC key by checking if it supports signing and hasn't been invalidated
             guard let ecItem = ecItem else {
                 return false
             }
             let ecPrivateKey = ecItem as! SecKey
-            return SecKeyIsAlgorithmSupported(ecPrivateKey, .sign, .ecdsaSignatureMessageX962SHA256)
+            let supportsAlgorithm = SecKeyIsAlgorithmSupported(ecPrivateKey, .sign, .ecdsaSignatureMessageX962SHA256)
+            
+            // If the key doesn't support the algorithm anymore, it might be invalidated
+            if !supportsAlgorithm {
+                return false // Key was invalidated due to biometric changes
+            }
+            
+            return true
         }
 
         // For hybrid mode, both keys must exist
@@ -648,15 +660,19 @@ private func migrateToSecureEnclave(options: [String: String]?, result: @escapin
             return true
         }
 
-        // Validate the EC key by attempting to decrypt the RSA key
+        // Validate the EC key by checking algorithm support and attempting basic validation
         guard let ecItem = ecItem else {
             return false
         }
         let ecPrivateKey = ecItem as! SecKey
 
         let algorithm: SecKeyAlgorithm = .eciesEncryptionStandardX963SHA256AESGCM
-        guard SecKeyIsAlgorithmSupported(ecPrivateKey, .decrypt, algorithm) else {
-            return false
+        let supportsDecryption = SecKeyIsAlgorithmSupported(ecPrivateKey, .decrypt, algorithm)
+        let supportsSigning = SecKeyIsAlgorithmSupported(ecPrivateKey, .sign, .ecdsaSignatureMessageX962SHA256)
+        
+        // If the key doesn't support required algorithms anymore, it might be invalidated
+        if !supportsDecryption || !supportsSigning {
+            return false // Key was invalidated due to biometric changes
         }
 
         guard rsaItem is Data else {
